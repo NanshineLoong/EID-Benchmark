@@ -21,7 +21,8 @@ classifiers = [
 ]
 
 dependencies = [
-    "camel-ai>=0.2.0",
+    "camel-ai==0.2.82",
+    "mcp<2",
     "pydantic>=2.0",
     "python-dotenv>=1.0.0",
     "tqdm>=4.65.0",

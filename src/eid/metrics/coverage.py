@@ -6,6 +6,9 @@ import re
 from dataclasses import dataclass, field
 from typing import Any
 
+# A [REFERENCE] section made only of indices, e.g. "2", "2, 5", "2 and 5".
+_BARE_INDEX_LIST = re.compile(r"^\d+(?:\s*(?:,|;|and|&)\s*\d+)*\s*$", re.IGNORECASE)
+
 
 @dataclass
 class GroundTruthFacts:
@@ -34,6 +37,7 @@ class CoverageResult:
     patient_coverage: float
     exam_coverage: float
     information_coverage_rate: float
+    pooled_coverage_rate: float
     collected_patient_facts: list[str]
     collected_exam_facts: list[str]
     ground_truth_patient_facts: list[str]
@@ -78,7 +82,11 @@ def find_fact_indices_in_content(content: str, role: str | None = None) -> set[s
             ref_content = ref_match.group(1).strip()
             if ref_content.upper() == "N/A":
                 return set()
-            return set(re.findall(r"(\d+)\.", ref_content))
+            indices = set(re.findall(r"(\d+)\.", ref_content))
+            if not indices and _BARE_INDEX_LIST.match(ref_content):
+                # Some simulators cite only the index, e.g. "[REFERENCE] 2" or "2, 5".
+                indices = set(re.findall(r"\d+", ref_content))
+            return indices
         return set()
     return set(re.findall(r"(\d+)\.", content))
 
@@ -129,9 +137,14 @@ def compute_coverage(
     )
     exam_coverage = len(collected_exam_ids) / exam_total if exam_total else 1.0
 
+    # ICR as reported in the paper's tables: the mean of patient-evidence and
+    # exam-evidence coverage (each source weighted equally).
+    information_coverage_rate = (patient_coverage + exam_coverage) / 2
+
+    # |collected| / |all evidences|, pooling both sources (formula in Sec. 2.2).
     total_collected = len(collected_patient_ids) + len(collected_exam_ids)
     total_facts = ground_truth.total
-    information_coverage_rate = total_collected / total_facts if total_facts else 1.0
+    pooled_coverage_rate = total_collected / total_facts if total_facts else 1.0
 
     collected_patient_facts = [
         f for f in patient_facts
@@ -146,6 +159,7 @@ def compute_coverage(
         patient_coverage=patient_coverage,
         exam_coverage=exam_coverage,
         information_coverage_rate=information_coverage_rate,
+        pooled_coverage_rate=pooled_coverage_rate,
         collected_patient_facts=collected_patient_facts,
         collected_exam_facts=collected_exam_facts,
         ground_truth_patient_facts=patient_facts,

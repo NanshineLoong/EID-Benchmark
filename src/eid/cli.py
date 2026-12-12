@@ -102,15 +102,15 @@ Examples:
     )
     parser.add_argument(
         "--patient-model",
-        help="Model for patient simulator (default: same as doctor)",
+        help="Model for patient simulator (default: $DEFAULT_MODEL if set, else gpt-5-mini as in the paper)",
     )
     parser.add_argument(
         "--reporter-model",
-        help="Model for reporter simulator (default: same as doctor)",
+        help="Model for reporter simulator (default: $DEFAULT_MODEL if set, else gpt-5-mini as in the paper)",
     )
     parser.add_argument(
         "--annotator-model",
-        help="Model for evaluation judge (default: same as doctor)",
+        help="Model for evaluation judge (default: $DEFAULT_MODEL if set, else gpt-5-mini as in the paper)",
     )
 
     # SC/REFINE specific roles

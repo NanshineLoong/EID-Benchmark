@@ -9,3 +9,8 @@ __pycache__/
 *$py.class
 *.so
 .Python
+
+# ClinicalBench data must not be committed (license forbids redistribution)
+data/ClinicalBench/
+data/clinicalbench_sampled*.jsonl
+data/clinicalbench_segmented*.jsonl

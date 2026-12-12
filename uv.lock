@@ -632,6 +632,7 @@ source = { editable = "." }
 dependencies = [
     { name = "camel-ai" },
     { name = "matplotlib" },
+    { name = "mcp" },
     { name = "openpyxl" },
     { name = "pandas" },
     { name = "pydantic" },
@@ -649,8 +650,9 @@ dev = [
 
 [package.metadata]
 requires-dist = [
-    { name = "camel-ai", specifier = ">=0.2.0" },
+    { name = "camel-ai", specifier = "==0.2.82" },
     { name = "matplotlib", specifier = ">=3.7.0" },
+    { name = "mcp", specifier = "<2" },
     { name = "mypy", marker = "extra == 'dev'", specifier = ">=1.0" },
     { name = "openpyxl", specifier = ">=3.1.0" },
     { name = "pandas", specifier = ">=2.0.0" },

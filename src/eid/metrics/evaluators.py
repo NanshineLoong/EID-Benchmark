@@ -45,6 +45,7 @@ class Metric(ABC):
                 "total_items": 0,
                 "top1_accuracy": 0.0,
                 "avg_information_coverage_rate": 0.0,
+                "avg_pooled_coverage_rate": 0.0,
                 "avg_patient_coverage": 0.0,
                 "avg_exam_coverage": 0.0,
             }
@@ -54,6 +55,9 @@ class Metric(ABC):
 
         avg_info_coverage = sum(
             r.get("information_coverage_rate", 0.0) for r in results
+        ) / total
+        avg_pooled_coverage = sum(
+            r.get("pooled_coverage_rate", 0.0) for r in results
         ) / total
         avg_patient_coverage = sum(
             r.get("patient_coverage", 0.0) for r in results
@@ -67,6 +71,7 @@ class Metric(ABC):
             "correct_count": correct_count,
             "top1_accuracy": correct_count / total if total > 0 else 0.0,
             "avg_information_coverage_rate": avg_info_coverage,
+            "avg_pooled_coverage_rate": avg_pooled_coverage,
             "avg_patient_coverage": avg_patient_coverage,
             "avg_exam_coverage": avg_exam_coverage,
             "results": results,
@@ -90,151 +95,215 @@ class ExactMatchMetric(Metric):
         }, is_correct
 
 
-class LLMJudgeMetric(Metric):
-    """LLM-based evaluation metric using a judge model.
+# ---------------------------------------------------------------------------
+# Judge prompts.
+#
+# These are the prompts used to produce the results reported in the paper
+# (copied verbatim from the original experiment code, typos included), so
+# that numbers obtained with this repository are comparable to the paper.
+# ---------------------------------------------------------------------------
 
-    Uses an LLM to compare the prediction against ground truth,
-    useful for semantic matching of diagnoses.
+_YES_NO_SYSTEM_PROMPT = (
+    "You are responsible for determining if the {correct} diagnosis and the doctor "
+    "diagnosis are the same disease. Please respond only with Yes or No. Nothing else."
+)
+
+_DIFFERENTIAL_RUBRIC = (
+    "You will receive a student's answer containing 5 differential diagnoses, as well "
+    "as the reference diagnosis. You need to score each diagnosis from the student's "
+    "answer according to the following rules:\n\n"
+    "2 = The student’s diagnosis exactly matches the reference diagnosis;\n"
+    "1 = The student’s diagnosis is a broad category that includes the reference "
+    "diagnosis;\n"
+    "0 = The student's diagnosis does not meet the criteria for a score of 1 or 2.\n\n"
+    "Here is the student’s answer:\n"
+    "{student_answer}\n\n"
+    "Here is the reference diagnosis:\n"
+    "{reference}\n\n"
+    "Output Format: Output the scores in the following format.\n"
+)
+
+_SCORE_X_FORMAT = "".join(
+    f"{i}. Disease {i} name: score X;\n" for i in range(1, 6)
+) + "Do not output anything else."
+
+_BOXED_FORMAT = (
+    "1. Disease 1 Name: \\boxed{The Score of Disease 1};\n"
+    + "".join(
+        f"{i}. Disease {i} name: \\boxed{{The Score of Disease {i}}};\n"
+        for i in range(2, 6)
+    )
+    + "Do not output anything else."
+)
+
+# Per-dataset judge configuration.
+#   kind="yes_no":        direct diagnosis, judge answers Yes/No.
+#   kind="differential":  top-5 differential diagnosis, judge scores each item 0/1/2.
+JUDGE_CONFIGS: dict[str, dict[str, Any]] = {
+    "medqa": {
+        "kind": "yes_no",
+        "system_prompt": _YES_NO_SYSTEM_PROMPT.format(correct="corrent"),
+        "user_template": (
+            "\nHere is the correct diagnosis: {reference}\n"
+            " Here was the doctor dialogue: {prediction}\nAre these the same?"
+        ),
+    },
+    "derm": {
+        "kind": "yes_no",
+        "system_prompt": _YES_NO_SYSTEM_PROMPT.format(correct="correct"),
+        "user_template": (
+            "\nHere is the correct diagnosis: {reference}\n"
+            " Here was the doctor's diagnosis: {prediction}\nAre these the same?"
+        ),
+    },
+    "diagnosisarena": {
+        "kind": "differential",
+        "system_prompt": (
+            "You are an expert in diagnosing challenging medical cases. You will be "
+            "given a student's ranked differential diagnoses and a reference final "
+            "diagnosis, and you must score each diagnosis."
+        ),
+        "user_prefix": "You are an expert in diagnosing challenging cases. ",
+        "output_format": _BOXED_FORMAT,
+        "score_pattern": re.compile(r"\\boxed{(.*?)}"),
+    },
+    "clinicalbench": {
+        "kind": "differential",
+        "system_prompt": (
+            "You are an expert clinician. You will carefully evaluate differential "
+            "diagnoses against a reference diagnosis."
+        ),
+        "user_prefix": "You are an expert clinician. ",
+        "ascii_quotes": True,
+        "output_format": _SCORE_X_FORMAT,
+        "score_pattern": re.compile(r"score\s+(\d+)", re.IGNORECASE),
+    },
+    "rarearena": {
+        "kind": "differential",
+        "system_prompt": (
+            "You are an expert in the field of rare diseases. You will carefully "
+            "evaluate differential diagnoses against a reference rare-disease diagnosis."
+        ),
+        "user_prefix": "You are an expert in rare disease field. ",
+        "output_format": _SCORE_X_FORMAT,
+        "score_pattern": re.compile(r"score\s+(\d+)", re.IGNORECASE),
+    },
+}
+
+
+class LLMJudgeMetric(Metric):
+    """LLM-as-judge metric with the dataset-specific prompts used in the paper.
+
+    A fresh judge agent is created for every case, so judgments never share
+    conversation history (and the metric is safe to call from many threads).
     """
 
-    def __init__(
-        self,
-        judge_config: "ModelConfig",
-        task_type: str = "diagnosis",
-    ) -> None:
-        """Initialize LLM judge metric.
+    def __init__(self, judge_config: "ModelConfig", dataset_name: str) -> None:
+        """Initialize the judge metric.
 
         Args:
-            judge_config: Model configuration for the judge
-            task_type: Type of task (diagnosis or differential_diagnosis)
+            judge_config: Model configuration for the judge.
+            dataset_name: Dataset name; selects the judge prompt and scoring rule.
         """
+        name = dataset_name.lower()
+        if name not in JUDGE_CONFIGS:
+            raise ValueError(f"No judge configuration for dataset: {dataset_name}")
         self.judge_config = judge_config
-        self.task_type = task_type
-        self._judge: Any = None
-
-    def _get_judge(self) -> Any:
-        """Lazy initialization of judge agent."""
-        if self._judge is None:
-            system_prompt = self._get_judge_system_prompt()
-            self._judge = create_agent(
-                role_id="judge",
-                system_prompt=system_prompt,
-                config=self.judge_config,
-            )
-        return self._judge
-
-    def _get_judge_system_prompt(self) -> str:
-        """Get system prompt for judge based on task type."""
-        if self.task_type == "differential_diagnosis":
-            return (
-                "You are an expert clinician evaluating differential diagnoses. "
-                "You will compare a predicted diagnosis list against a reference diagnosis.\n\n"
-                "For each predicted diagnosis, score it as follows:\n"
-                "- Score 2: Exact match or clinically equivalent\n"
-                "- Score 1: Related condition (parent/child relationship, similar presentation)\n"
-                "- Score 0: Unrelated or incorrect\n\n"
-                "Output format:\n"
-                "Diagnosis 1: [prediction] -> Score [0/1/2]\n"
-                "...\n"
-                "TOP1_CORRECT: [YES/NO]\n"
-                "TOP5_CORRECT: [YES/NO]"
-            )
-        else:
-            return (
-                "You are an expert clinician evaluating a medical diagnosis. "
-                "Compare the predicted diagnosis against the reference diagnosis.\n\n"
-                "Determine if the prediction is:\n"
-                "- CORRECT: Exact match or clinically equivalent diagnosis\n"
-                "- INCORRECT: Different or wrong diagnosis\n\n"
-                "Output format:\n"
-                "ANALYSIS: [Brief explanation]\n"
-                "VERDICT: [CORRECT/INCORRECT]"
-            )
-
-    def compare(self, prediction: str, ground_truth: str) -> tuple[dict[str, Any], bool]:
-        """Compare using LLM judge."""
-        judge = self._get_judge()
-
-        prompt = (
-            f"Reference Diagnosis:\n{ground_truth}\n\n"
-            f"Predicted Diagnosis:\n{prediction}\n\n"
-            "Please evaluate the prediction."
+        self.dataset_name = name
+        self.spec = JUDGE_CONFIGS[name]
+        self.task_type = (
+            "differential_diagnosis" if self.spec["kind"] == "differential" else "diagnosis"
         )
 
+    def _new_judge(self) -> Any:
+        """Create an independent judge agent for a single case."""
+        return create_agent(
+            role_id="judge",
+            system_prompt=self.spec["system_prompt"],
+            config=self.judge_config,
+        )
+
+    def build_prompt(self, prediction: str, ground_truth: str) -> str:
+        """Build the user message sent to the judge."""
+        if self.spec["kind"] == "yes_no":
+            return self.spec["user_template"].format(
+                reference=ground_truth, prediction=prediction
+            )
+        rubric = _DIFFERENTIAL_RUBRIC
+        if self.spec.get("ascii_quotes"):
+            rubric = rubric.replace("\u2019", "'")
+        return (
+            self.spec["user_prefix"]
+            + rubric.format(student_answer=prediction, reference=ground_truth)
+            + self.spec["output_format"]
+        )
+
+    @staticmethod
+    def parse_yes_no(response: str) -> bool:
+        """A judgment is correct only if the judge answers exactly 'Yes'."""
+        return response.strip().lower() == "yes"
+
+    def parse_scores(self, response: str) -> list[int]:
+        """Extract the per-diagnosis scores (0/1/2) in order."""
+        scores: list[int] = []
+        for raw in self.spec["score_pattern"].findall(response or ""):
+            try:
+                scores.append(int(str(raw).strip()))
+            except ValueError:
+                logger.debug("Unparseable judge score: %r", raw)
+        return scores
+
+    def compare(self, prediction: str, ground_truth: str) -> tuple[dict[str, Any], bool]:
+        """Judge one case with a fresh judge agent."""
+        result: dict[str, Any] = {
+            "prediction": prediction,
+            "ground_truth": ground_truth,
+        }
         try:
-            response = judge.step(prompt)
+            response = self._new_judge().step(self.build_prompt(prediction, ground_truth))
+        except Exception as e:  # judge failure counts as incorrect, never string-matched
+            logger.warning("LLM judge failed: %s", e)
+            result.update({"judge_error": str(e), "is_correct": False})
+            if self.spec["kind"] == "differential":
+                result.update({"scores": [], "top5_correct": False})
+            return result, False
 
-            if self.task_type == "differential_diagnosis":
-                is_correct = self._parse_differential_response(response)
-            else:
-                is_correct = self._parse_diagnosis_response(response)
+        result["judge_response"] = response
+        if self.spec["kind"] == "yes_no":
+            is_correct = self.parse_yes_no(response)
+        else:
+            scores = self.parse_scores(response)
+            if not scores:
+                logger.warning("Could not parse judge scores: %r", response[:200])
+            # Top-1 success: the first listed diagnosis scores 2 (exact match).
+            is_correct = bool(scores) and scores[0] == 2
+            result["scores"] = scores
+            result["top5_correct"] = bool(scores) and max(scores[:5]) == 2
+        result["is_correct"] = is_correct
+        return result, is_correct
 
-            return {
-                "prediction": prediction,
-                "ground_truth": ground_truth,
-                "judge_response": response,
-                "is_correct": is_correct,
-            }, is_correct
-
-        except Exception as e:
-            logger.warning(f"LLM judge failed: {e}")
-            # Fallback to simple string matching
-            is_correct = ground_truth.lower() in prediction.lower()
-            return {
-                "prediction": prediction,
-                "ground_truth": ground_truth,
-                "judge_error": str(e),
-                "is_correct": is_correct,
-            }, is_correct
-
-    def _parse_diagnosis_response(self, response: str) -> bool:
-        """Parse judge response for diagnosis task."""
-        response_upper = response.upper()
-        if "VERDICT:" in response_upper:
-            if "CORRECT" in response_upper.split("VERDICT:")[-1]:
-                return "INCORRECT" not in response_upper.split("VERDICT:")[-1].split("\n")[0]
-        return "CORRECT" in response_upper and "INCORRECT" not in response_upper
-
-    def _parse_differential_response(self, response: str) -> bool:
-        """Parse judge response for differential diagnosis task."""
-        response_upper = response.upper()
-        # Check TOP1_CORRECT
-        if "TOP1_CORRECT:" in response_upper:
-            top1_line = response_upper.split("TOP1_CORRECT:")[-1].split("\n")[0]
-            return "YES" in top1_line
-        # Fallback: check for any Score 2 in first diagnosis
-        score_match = re.search(r"DIAGNOSIS\s*1.*SCORE\s*2", response_upper)
-        return score_match is not None
+    def summarize(self, results: list[dict[str, Any]]) -> dict[str, Any]:
+        """Summarize results, adding top-5 accuracy for differential tasks."""
+        summary = super().summarize(results)
+        if self.spec["kind"] == "differential" and results:
+            top5 = sum(1 for r in results if r.get("top5_correct", False))
+            summary["top5_accuracy"] = top5 / len(results)
+        return summary
 
 
 def get_metric(
     dataset_name: str,
     judge_config: "ModelConfig | None" = None,
 ) -> Metric:
-    """Get appropriate metric for a dataset.
+    """Get the evaluation metric for a dataset.
 
     Args:
         dataset_name: Name of the dataset
-        judge_config: Optional model config for LLM judge
+        judge_config: Model config for the LLM judge
 
     Returns:
-        Configured Metric instance
+        LLMJudgeMetric for the supported datasets, otherwise ExactMatchMetric
     """
-    # Datasets that need LLM judge for semantic matching
-    llm_judge_datasets = {
-        "diagnosisarena",
-        "clinicalbench",
-        "rarearena",
-        "medqa",
-        "derm",
-    }
-
-    if dataset_name.lower() in llm_judge_datasets and judge_config is not None:
-        task_type = (
-            "differential_diagnosis"
-            if dataset_name.lower() in {"diagnosisarena", "clinicalbench", "rarearena"}
-            else "diagnosis"
-        )
-        return LLMJudgeMetric(judge_config=judge_config, task_type=task_type)
-
+    if dataset_name.lower() in JUDGE_CONFIGS and judge_config is not None:
+        return LLMJudgeMetric(judge_config=judge_config, dataset_name=dataset_name)
     return ExactMatchMetric()

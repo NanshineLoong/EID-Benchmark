@@ -74,6 +74,10 @@ class Benchmark:
         if self.save_traces:
             trace_dir.mkdir(parents=True, exist_ok=True)
 
+        # Datasets may list the same case more than once (e.g. ClinicalBench);
+        # give repeated case ids distinct trace files instead of overwriting.
+        trace_names_used: dict[str, int] = {}
+
         # Run evaluation
         with ThreadPoolExecutor(max_workers=max_workers) as executor:
             futures = {
@@ -96,7 +100,10 @@ class Benchmark:
 
                     # Save trace if enabled
                     if self.save_traces:
-                        trace_path = trace_dir / f"{item.case_id}.json"
+                        n = trace_names_used.get(item.case_id, 0)
+                        trace_names_used[item.case_id] = n + 1
+                        stem = item.case_id if n == 0 else f"{item.case_id}_{n + 1}"
+                        trace_path = trace_dir / f"{stem}.json"
                         self._save_trace(trace_path, full_result)
 
                 except Exception as e:
@@ -167,6 +174,7 @@ class Benchmark:
             "metadata": result.metadata,
             "coverage": {
                 "information_coverage_rate": coverage_result.information_coverage_rate,
+                "pooled_coverage_rate": coverage_result.pooled_coverage_rate,
                 "patient_coverage": coverage_result.patient_coverage,
                 "exam_coverage": coverage_result.exam_coverage,
                 "ground_truth_patient_facts": coverage_result.ground_truth_patient_facts,
@@ -195,6 +203,7 @@ class Benchmark:
         result["information_coverage_rate"] = coverage.get(
             "information_coverage_rate", 0.0
         )
+        result["pooled_coverage_rate"] = coverage.get("pooled_coverage_rate", 0.0)
         result["patient_coverage"] = coverage.get("patient_coverage", 0.0)
         result["exam_coverage"] = coverage.get("exam_coverage", 0.0)
         return result

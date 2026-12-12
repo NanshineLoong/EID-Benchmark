@@ -33,9 +33,8 @@ The evaluation framework simulates realistic clinical workflows where a doctor m
 git clone https://github.com/NanshineLoong/EID-Benchmark.git
 cd eid-benchmark
 
-uv venv --python 3.12
+uv sync --python 3.12   # installs the locked dependency versions
 source .venv/bin/activate
-uv pip install -e .
 ```
 
 ### 2) Configure API
@@ -70,6 +69,19 @@ eid-eval --datasets medqa diagnosisarena rarearena derm \
   --max-workers 50
 ```
 
+### Paper setting
+To reproduce the numbers in the paper, keep the following defaults:
+- **Simulators and judge:** the patient simulator, reporter simulator and judge all use `gpt-5-mini` (`gpt-5-mini-2025-08-07` in the paper), whichever doctor model you evaluate.
+  `--patient-model`, `--reporter-model` and `--annotator-model` default to `$DEFAULT_MODEL`, or `gpt-5-mini` if it is unset.
+  Using a weak model such as a 7B model as the patient will lower both ICR and SR. For example, the patient may cite only `[REFERENCE] 2` instead of the full fact.
+- **Decoding:** temperature 0 for all roles. The patient and reporter see only the current turn (context window 1).
+- **Judge:** a fresh judge is created for every case, using the dataset-specific prompts from the original experiments.
+  - MedQA and Derm: the judge answers Yes/No.
+  - DiagnosisArena, RareArena and ClinicalBench: the judge scores each of the 5 differential diagnoses 0/1/2.
+  - SR is top-1: the first diagnosis must score 2.
+- **ICR:** `avg_information_coverage_rate` is the mean of patient-evidence coverage and exam-evidence coverage. This is how the ICR values in the paper's tables were computed.
+  `avg_pooled_coverage_rate` instead pools both evidence sources into a single |collected| / |all evidences|.
+
 
 ## Datasets
 All available datasets are placed under `data/`.
@@ -78,7 +90,23 @@ All available datasets are placed under `data/`.
 - **[DiagnosisArena](https://huggingface.co/datasets/shzyk/DiagnosisArena)**: `data/DiagnosisArena_segmented.jsonl`.
 - **[RareArena](https://github.com/zhao-zy15/RareArena)**: `data/RDC_segmented.jsonl`.
 - **[Derm (CRAFT-MD)](https://github.com/rajpurkarlab/craft-md)**: `data/derm_segmented.jsonl`.
-- **[ClinicalBench](https://github.com/WeixiangYAN/ClinicalLab)**: we do **not** redistribute a segmented version here，please follow the original repo’s instructions to access the data.
+- **[ClinicalBench](https://github.com/WeixiangYAN/ClinicalLab)**: the ClinicalBench license does not allow us to redistribute the data, so it is not included here. See [ClinicalBench subset](#clinicalbench-subset) below to rebuild it.
+
+### ClinicalBench subset
+1. **Get the data.** Download ClinicalBench from the [ClinicalLab repo](https://github.com/WeixiangYAN/ClinicalLab) under its license, and place `data_en.json` at `data/ClinicalBench/data_en.json`.
+2. **Sample the cases.** Run `python scripts/sample_clinicalbench.py`. It uses frequency-stratified sampling by `principal_diagnosis` with seed 2025.
+   `data/clinicalbench_case_ids.csv` lists the expected 200 entries by `clinical_case_uid`. ClinicalBench copies are watermarked per recipient, so if your output differs, select the cases by `clinical_case_uid` from that file.
+   Note that 8 cases appear twice: the subset has 200 entries but 192 unique cases. The paper results are computed over all 200 entries.
+3. **Build the atomic evidence.** Segment only `clinical_case_summary`:
+   ```bash
+   eid-segment --dataset data/clinicalbench_sampled.jsonl \
+     --fields clinical_case_summary --model gpt-5-mini --max-items 200 \
+     --out data/clinicalbench_segmented.jsonl
+   ```
+   The paper version has on average 21.76 patient evidences and 21.14 exam evidences per case. LLM segmentation is not fully deterministic, so a regenerated file will differ slightly.
+4. **Run the evaluation.** Use `--datasets clinicalbench`. The reference diagnosis is `principal_diagnosis`.
+
+If you have obtained ClinicalBench and need the exact segmented file used in the paper, please contact us.
 
 ### Add your own dataset
 
